@@ -1,0 +1,56 @@
+# Copy of .github/workflows/pages.yml in the public repo (maitrungduc1410/BuryTheSwarm).
+# The private repo builds the site (landing + WebGL game at /play/) and starts this workflow;
+# Pages can only be deployed from a workflow in the repo that owns the site.
+name: Deploy site
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Run id of the private Release workflow that built the site"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Check input
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run_id must be a number"; exit 1; }
+
+      - name: Download the built site from the private repo
+        uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+          repository: maitrungduc1410/BuryTheSwarm-private
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.PRIVATE_ARTIFACTS_TOKEN }}
+
+      - name: Check the site
+        run: |
+          test -f site/index.html
+          test -f site/play/index.html
+          du -sh site
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - id: deploy
+        uses: actions/deploy-pages@v5
