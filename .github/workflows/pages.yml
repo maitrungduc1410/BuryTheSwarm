@@ -13,6 +13,9 @@ on:
 
 permissions:
   contents: read
+  # deploy-pages looks up this run's github-pages artifact through the API, which needs actions: read
+  # once permissions are listed explicitly.
+  actions: read
   pages: write
   id-token: write
 
