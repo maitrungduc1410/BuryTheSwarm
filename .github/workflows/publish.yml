@@ -1,0 +1,356 @@
+# Copy to .github/workflows/publish.yml in the public repo, with release/ at the repo root.
+# The private Build workflow supplies a draft tag. Signing and store jobs consume its files.
+name: Publish
+run-name: Publish ${{ inputs.build_tag }} (${{ inputs.targets }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version passed to Build"
+        required: true
+        type: string
+      flavor:
+        description: "Build flavor"
+        required: true
+        type: choice
+        options: [production, debug]
+      build_tag:
+        description: "Unsigned build draft tag, for example build-v0.9.0"
+        required: true
+        type: string
+      targets:
+        description: "Comma-separated targets (github, itch)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-${{ inputs.version }}-${{ inputs.flavor }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  VERSION: ${{ inputs.version }}
+  FLAVOR: ${{ inputs.flavor }}
+  BUILD_TAG: ${{ inputs.build_tag }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.stage.outputs.targets }}
+      private_sha: ${{ steps.stage.outputs.private_sha }}
+      macos: ${{ steps.stage.outputs.macos }}
+    steps:
+      - name: Stage the build draft
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] || [[ "$VERSION" =~ -debug\.[0-9]+$ ]]; then
+            echo "::error::Version must look like 0.9.0 or 0.9.0-beta.1 (-debug.N is reserved)"
+            exit 1
+          fi
+          suffix=
+          case "$FLAVOR" in
+            production) [[ "$BUILD_TAG" == "build-v$VERSION" ]] || { echo "::error::Expected build-v$VERSION"; exit 1; } ;;
+            debug)
+              prefix="build-v$VERSION-debug."
+              [[ "$BUILD_TAG" == "$prefix"* && "${BUILD_TAG#"$prefix"}" =~ ^[0-9]+$ ]] ||
+                { echo "::error::Expected build-v$VERSION-debug.<run number>"; exit 1; }
+              suffix=-debug ;;
+            *) echo "::error::Unknown build flavor"; exit 1 ;;
+          esac
+
+          # Add eligible names here when adding a store job. Downstream ifs use whole target names.
+          targets=$(jq -cen --arg raw "$TARGETS" '
+            $raw | split(",") | map(gsub("^\\s+|\\s+$"; "")) | unique
+            | select(length > 0 and all(. == "github" or . == "itch"))') ||
+            { echo "::error::Targets must be a comma-separated list of github and itch"; exit 1; }
+
+          release=$(gh release view "$BUILD_TAG" --json isDraft,body,assets)
+          jq -e '.isDraft' <<< "$release" >/dev/null || { echo "::error::$BUILD_TAG must be a draft"; exit 1; }
+          private_sha=$(jq -r .body <<< "$release" | sed -nE 's/^Private commit: ([0-9a-f]{40})$/\1/p')
+          [[ "$private_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$BUILD_TAG has no valid private commit in its notes"; exit 1; }
+
+          patterns=()
+          available=$(jq -c '[.assets[] | select(.state == "uploaded") | .name]' <<< "$release")
+          for file in "BuryTheSwarm-windows$suffix.zip" "mac-unsigned$suffix.tar" \
+                      "BuryTheSwarm-linux$suffix.tar.gz" "BuryTheSwarm-web$suffix.zip"; do
+            if jq -e --arg file "$file" 'index($file) != null' <<< "$available" >/dev/null; then
+              patterns+=(--pattern "$file")
+            fi
+          done
+          [ "${#patterns[@]}" -gt 0 ] || { echo "::error::$BUILD_TAG has no unsigned builds"; exit 1; }
+          if [ "$FLAVOR" = production ] &&
+             jq -e 'index("itch") != null and index("github") == null' <<< "$targets" >/dev/null &&
+             jq -e 'index("itch-mac.zip") != null' <<< "$available" >/dev/null; then
+            patterns+=(--pattern itch-mac.zip)
+          fi
+          gh release download "$BUILD_TAG" --repo "$GH_REPO" --dir assets "${patterns[@]}"
+
+          macos=false
+          if [ -f "assets/mac-unsigned$suffix.tar" ]; then
+            macos=true
+          elif [ "$FLAVOR" = debug ] && jq -e 'index("github") != null' <<< "$targets" >/dev/null; then
+            echo "::warning::Skipping github signing because $BUILD_TAG has no debug macOS build"
+          fi
+          printf 'targets=%s\nprivate_sha=%s\nmacos=%s\n' "$targets" "$private_sha" "$macos" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-assets
+          path: assets/*
+          retention-days: 1
+          if-no-files-found: error
+
+  github:
+    needs: prepare
+    if: contains(fromJSON(needs.prepare.outputs.targets), 'github') && (inputs.flavor == 'production' || needs.prepare.outputs.macos == 'true')
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      PRIVATE_SHA: ${{ needs.prepare.outputs.private_sha }}
+    steps:
+      - name: Check the player release is free
+        if: inputs.flavor == 'production'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exists=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "v$VERSION" 'any(.[][]; .tag_name == $tag)')
+          [ "$exists" = false ] || { echo "::error::Player release v$VERSION already exists"; exit 1; }
+
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: release
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-assets
+          path: assets
+
+      - name: Check the inputs for signing
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          required=(P12 P12_PASSWORD TEAM_ID)
+          if [ "$FLAVOR" = production ]; then
+            for file in BuryTheSwarm-windows.zip mac-unsigned.tar BuryTheSwarm-linux.tar.gz; do
+              [ -f "assets/$file" ] || { echo "::error::$BUILD_TAG is missing $file; github needs all three desktop builds"; exit 1; }
+            done
+            required+=(API_KEY API_KEY_ID API_ISSUER)
+          fi
+          missing=()
+          for name in "${required[@]}"; do [ -n "${!name}" ] || missing+=("$name"); done
+          [ ${#missing[@]} -eq 0 ] || { echo "::error::Missing signing settings: ${missing[*]} (see docs/releasing.md in the private repo)"; exit 1; }
+
+      - name: Import signing certificate
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          umask 077
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password=$(openssl rand -hex 16)
+          printf '::add-mask::%s\n' "$password"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          keychains=("$keychain")
+          while IFS= read -r path; do keychains+=("$path"); done < <(security list-keychains -d user | sed -En 's/^[[:space:]]*"(.*)"$/\1/p')
+          security list-keychains -d user -s "${keychains[@]}"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          identities=$(security find-identity -v -p codesigning "$keychain")
+          certificate=$(awk -v team="($TEAM_ID)" '/Developer ID Application/ && index($0, team) { print; exit }' <<< "$identities")
+          [ -n "$certificate" ] || { echo "::error::No Developer ID Application certificate for the configured team"; exit 1; }
+          identity=$(awk '{ print $2 }' <<< "$certificate")
+          subject=$(awk -F'"' '{ print $2 }' <<< "$certificate")
+          printf '::add-mask::%s\n' "$identity"
+          printf '::add-mask::%s\n' "$subject"
+          printf 'KEYCHAIN=%s\nIDENTITY=%s\n' "$keychain" "$identity" >> "$GITHUB_ENV"
+
+      - name: Sign the app
+        run: |
+          suffix=$([ "$FLAVOR" = debug ] && echo "-debug" || true)
+          mkdir -p "$RUNNER_TEMP/app"
+          tar -C "$RUNNER_TEMP/app" -xf "assets/mac-unsigned$suffix.tar"
+          bash release/sign-mac.sh "$RUNNER_TEMP/app/BuryTheSwarm.app" "$IDENTITY" "$KEYCHAIN"
+          lipo -archs "$RUNNER_TEMP/app/BuryTheSwarm.app/Contents/MacOS/BuryTheSwarm"
+
+      - name: Build and sign the DMG
+        if: inputs.flavor == 'production'
+        run: |
+          mkdir -p "$RUNNER_TEMP/dmg"
+          ditto "$RUNNER_TEMP/app/BuryTheSwarm.app" "$RUNNER_TEMP/dmg/Bury the Swarm.app"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          hdiutil create -volname "Bury the Swarm" -srcfolder "$RUNNER_TEMP/dmg" -fs HFS+ -format UDZO -ov assets/BuryTheSwarm-macos.dmg
+          codesign --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp assets/BuryTheSwarm-macos.dmg
+
+      # One notarization for the DMG covers the app inside it as well.
+      - name: Notarize and staple
+        if: inputs.flavor == 'production'
+        env:
+          API_KEY: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          umask 077
+          printf '%s\n' "$API_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+          xcrun notarytool submit assets/BuryTheSwarm-macos.dmg --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$API_KEY_ID" --issuer "$API_ISSUER" --wait --timeout 30m
+          xcrun stapler staple assets/BuryTheSwarm-macos.dmg
+          xcrun stapler staple "$RUNNER_TEMP/app/BuryTheSwarm.app"
+          spctl --assess --type open --context context:primary-signature --verbose assets/BuryTheSwarm-macos.dmg
+          spctl --assess --type execute --verbose "$RUNNER_TEMP/app/BuryTheSwarm.app"
+
+      - name: Store the stapled app for itch.io
+        if: inputs.flavor == 'production'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ditto -c -k --keepParent "$RUNNER_TEMP/app/BuryTheSwarm.app" assets/itch-mac.zip
+          gh release upload "$BUILD_TAG" --clobber assets/itch-mac.zip
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.flavor == 'production' && contains(fromJSON(needs.prepare.outputs.targets), 'itch')
+        with:
+          name: itch-mac
+          path: assets/itch-mac.zip
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Draft the player release
+        if: inputs.flavor == 'production'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          line="- Publish github | $VERSION | $PRIVATE_SHA | drafted Windows zip, notarized macOS DMG and Linux tar.gz"
+          build_notes=$(gh release view "$BUILD_TAG" --json body --jq .body)
+          {
+            printf 'Bury the Swarm %s. Free, full game. Windows (zip), macOS (dmg) and Linux (tar.gz).\n\n' "$VERSION"
+            printf '%s\n' "$line"
+            sed -n '/^- Publish /p' <<< "$build_notes"
+          } > "$RUNNER_TEMP/release-notes.md"
+          url=$(gh release create "v$VERSION" --draft --title "Bury the Swarm $VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" \
+            assets/BuryTheSwarm-windows.zip assets/BuryTheSwarm-macos.dmg assets/BuryTheSwarm-linux.tar.gz)
+          printf '%s ([draft](%s))\n' "$line" "$url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach the signed debug app
+        if: inputs.flavor == 'debug'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ditto -c -k --keepParent "$RUNNER_TEMP/app/BuryTheSwarm.app" assets/BuryTheSwarm-macos-debug.zip
+          gh release upload "$BUILD_TAG" --clobber assets/BuryTheSwarm-macos-debug.zip
+          printf -- '- Publish github | %s | %s | attached signed debug app to %s\n' \
+            "$VERSION" "$PRIVATE_SHA" "$BUILD_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Record a failed GitHub publish
+        if: failure()
+        run: printf -- '- Publish github | %s | %s | failed, see job log\n' "$VERSION" "$PRIVATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  itch:
+    needs: [prepare, github]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && inputs.flavor == 'production' && contains(fromJSON(needs.prepare.outputs.targets), 'itch') && (needs.github.result == 'success' || needs.github.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    env:
+      ITCH_GAME: ${{ vars.ITCH_GAME }}
+      PRIVATE_SHA: ${{ needs.prepare.outputs.private_sha }}
+    steps:
+      - name: Check itch.io settings
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: |
+          [ -n "$ITCH_GAME" ] && [ -n "$BUTLER_API_KEY" ] || { echo "::error::Set vars.ITCH_GAME and secrets.BUTLER_API_KEY"; exit 1; }
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-assets
+          path: assets
+
+      - uses: actions/download-artifact@v8
+        name: Fetch the newly stapled app
+        if: needs.github.result == 'success'
+        with:
+          name: itch-mac
+          path: assets
+
+      - name: Install butler
+        run: |
+          curl -fsSL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip -q butler.zip -d butler
+          chmod +x butler/butler
+          butler/butler -V
+
+      # itch.io recognizes desktop platforms from the channel names. Mark html5 as playable in the editor.
+      - name: Upload to itch.io
+        id: upload
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: |
+          push() {
+            butler/butler push "$1" "$ITCH_GAME:$2" --userversion "$VERSION"
+            printf '%s\n' "$2" >> "$RUNNER_TEMP/itch-channels"
+          }
+          if [ -f assets/BuryTheSwarm-windows.zip ]; then push assets/BuryTheSwarm-windows.zip windows; fi
+          if [ -f assets/BuryTheSwarm-linux.tar.gz ]; then
+            mkdir -p linux
+            tar -C linux -xzf assets/BuryTheSwarm-linux.tar.gz
+            push linux/BuryTheSwarm linux
+          fi
+          if [ -f assets/itch-mac.zip ]; then
+            push assets/itch-mac.zip osx
+          else
+            echo "::warning::Skipping osx: $BUILD_TAG has no stapled itch-mac.zip. Run github first to produce it."
+          fi
+          if [ -f assets/BuryTheSwarm-web.zip ]; then push assets/BuryTheSwarm-web.zip html5; fi
+
+      - name: Record the uploaded channels
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          if [ "$UPLOAD_OUTCOME" = skipped ]; then
+            printf -- '- Publish itch | %s | %s | failed before upload, see job log\n' "$VERSION" "$PRIVATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -s "$RUNNER_TEMP/itch-channels" ]; then
+            channels=$(paste -sd, "$RUNNER_TEMP/itch-channels")
+            line="- Publish itch | $VERSION | $PRIVATE_SHA | uploaded $channels"
+          else
+            line="- Publish itch | $VERSION | $PRIVATE_SHA | no channels uploaded"
+          fi
+          printf '%s ([itch.io](https://%s.itch.io/%s))\n' "$line" "${ITCH_GAME%%/*}" "${ITCH_GAME#*/}" >> "$GITHUB_STEP_SUMMARY"
+
+          # itch can run before github creates the player draft. Keep those lines with the build until then.
+          player_tag="v$VERSION"
+          exists=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$player_tag" 'any(.[][]; .tag_name == $tag)')
+          tag="$BUILD_TAG"
+          if [ "$exists" = true ]; then tag="$player_tag"; fi
+          notes=$(gh release view "$tag" --json body --jq .body)
+          printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" --notes-file -
