@@ -51,16 +51,32 @@ $manifest.Package.Properties.PublisherDisplayName = $env:MSSTORE_PUBLISHER_DISPL
 $manifestPath = Join-Path $root 'AppxManifest.xml'
 $manifest.Save($manifestPath)
 
-# Index the scale-qualified logos together in a single package.
+# Index the scale-qualified logos together in a single package. The manifest asks for
+# Logos\StoreLogo.png, so the resource names must keep the Logos folder. startIndexAt=Logos
+# dropped it (Files/StoreLogo.png) and the Store rejected the package, so index a tree that
+# holds only Logos\ from its root instead of the whole game folder.
+$priRoot = Join-Path $work 'pri'
+New-Item -ItemType Directory -Path $priRoot | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Logos') -Destination $priRoot -Recurse
 $priConfigPath = Join-Path $work 'priconfig.xml'
 & $makePri createconfig /cf $priConfigPath /dq en-US
 if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed (exit $LASTEXITCODE)." }
 [xml] $priConfig = Get-Content -LiteralPath $priConfigPath -Raw
 [void] $priConfig.DocumentElement.RemoveChild($priConfig.SelectSingleNode('/resources/packaging'))
-$priConfig.SelectSingleNode('/resources/index').SetAttribute('startIndexAt', 'Logos')
 $priConfig.Save($priConfigPath)
-& $makePri new /pr $root /cf $priConfigPath /mn $manifestPath /of (Join-Path $root 'resources.pri')
+$priPath = Join-Path $root 'resources.pri'
+& $makePri new /pr $priRoot /cf $priConfigPath /mn $manifestPath /of $priPath
 if ($LASTEXITCODE -ne 0) { throw "MakePri new failed (exit $LASTEXITCODE)." }
+
+$priDump = Join-Path $work 'resources-dump.xml'
+& $makePri dump /if $priPath /of $priDump /dt Detailed
+if ($LASTEXITCODE -ne 0) { throw "MakePri dump failed (exit $LASTEXITCODE)." }
+$dumpText = Get-Content -LiteralPath $priDump -Raw
+foreach ($logo in 'StoreLogo.png', 'Square44x44Logo.png', 'Square150x150Logo.png', 'Wide310x150Logo.png') {
+    if ($dumpText -notmatch [regex]::Escape("/Files/Logos/$logo")) {
+        throw "resources.pri has no Files/Logos/$logo, the name AppxManifest.xml uses."
+    }
+}
 
 # Pack with the SDK's default validation. The Store signs the package.
 & $makeAppx pack /d $root /p $OutputPath /o
