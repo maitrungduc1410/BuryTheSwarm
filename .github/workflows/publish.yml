@@ -20,9 +20,13 @@ on:
         required: true
         type: string
       targets:
-        description: "Comma-separated targets (github, itch)"
+        description: "Comma-separated targets (github, itch, msstore, mas)"
         required: true
         type: string
+      upload:
+        description: "Upload MSIX to a Partner Center draft after the first Store submission is published"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -73,8 +77,14 @@ jobs:
           # Add eligible names here when adding a store job. Downstream ifs use whole target names.
           targets=$(jq -cen --arg raw "$TARGETS" '
             $raw | split(",") | map(gsub("^\\s+|\\s+$"; "")) | unique
-            | select(length > 0 and all(. == "github" or . == "itch"))') ||
-            { echo "::error::Targets must be a comma-separated list of github and itch"; exit 1; }
+            | select(length > 0 and all(. == "github" or . == "itch" or . == "msstore" or . == "mas"))') ||
+            { echo "::error::Targets must be a comma-separated list of github, itch, msstore and mas"; exit 1; }
+          for store in msstore mas; do
+            if jq -e --arg store "$store" 'index($store) != null' <<< "$targets" >/dev/null; then
+              [ "$FLAVOR" = production ] || { echo "::error::$store requires production"; exit 1; }
+              [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$store requires a stable major.minor.patch version"; exit 1; }
+            fi
+          done
 
           release=$(gh release view "$BUILD_TAG" --json isDraft,body,assets)
           jq -e '.isDraft' <<< "$release" >/dev/null || { echo "::error::$BUILD_TAG must be a draft"; exit 1; }
@@ -83,8 +93,12 @@ jobs:
 
           patterns=()
           available=$(jq -c '[.assets[] | select(.state == "uploaded") | .name]' <<< "$release")
-          for file in "BuryTheSwarm-windows$suffix.zip" "mac-unsigned$suffix.tar" \
-                      "BuryTheSwarm-linux$suffix.tar.gz" "BuryTheSwarm-web$suffix.zip"; do
+          case "$targets" in
+            '["mas"]') files=(mac-unsigned.tar) ;;
+            '["msstore"]') files=(BuryTheSwarm-windows.zip) ;;
+            *) files=("BuryTheSwarm-windows$suffix.zip" "mac-unsigned$suffix.tar" "BuryTheSwarm-linux$suffix.tar.gz" "BuryTheSwarm-web$suffix.zip") ;;
+          esac
+          for file in "${files[@]}"; do
             if jq -e --arg file "$file" 'index($file) != null' <<< "$available" >/dev/null; then
               patterns+=(--pattern "$file")
             fi
@@ -354,3 +368,223 @@ jobs:
           if [ "$exists" = true ]; then tag="$player_tag"; fi
           notes=$(gh release view "$tag" --json body --jq .body)
           printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" --notes-file -
+
+  msstore:
+    # Wait for other release-note writers before adding the MSIX line.
+    needs: [prepare, github, itch]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && inputs.flavor == 'production' && contains(fromJSON(needs.prepare.outputs.targets), 'msstore') }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    concurrency:
+      group: msstore-publish
+    env:
+      PRIVATE_SHA: ${{ needs.prepare.outputs.private_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: release/msix
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-assets
+          path: assets
+
+      - name: Pack the unsigned Windows build
+        id: pack
+        shell: pwsh
+        env:
+          MSSTORE_IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          ./release/msix/pack.ps1 -Version $env:VERSION -WindowsZip assets/BuryTheSwarm-windows.zip -OutputPath "$env:GITHUB_WORKSPACE/assets/BuryTheSwarm.msix"
+
+      - name: Attach the MSIX and record its version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSIX_VERSION: ${{ steps.pack.outputs.version }}
+        run: |
+          gh release upload "$BUILD_TAG" --clobber assets/BuryTheSwarm.msix
+          line="- Publish msstore | $VERSION | $PRIVATE_SHA | packaged Windows MSIX $MSIX_VERSION"
+          printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+
+          # Carry the line into the player release even if github runs later.
+          player_tag="v$VERSION"
+          exists=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$player_tag" 'any(.[][]; .tag_name == $tag)')
+          tag="$BUILD_TAG"
+          if [ "$exists" = true ]; then tag="$player_tag"; fi
+          notes=$(gh release view "$tag" --json body --jq .body)
+          if ! grep -Fxq -- "$line" <<< "$notes"; then
+            printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" --notes-file -
+          fi
+
+      - uses: microsoft/setup-msstore-cli@v1.4
+        if: inputs.upload
+        with:
+          version: v0.4.5
+
+      - name: Upload the MSIX to a Store draft
+        if: inputs.upload
+        shell: pwsh
+        env:
+          MSSTORE_PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+        run: ./release/msix/upload-draft.ps1 -PackagePath assets/BuryTheSwarm.msix
+
+  mas:
+    # Keep release-note edits ordered even when another target fails.
+    needs: [prepare, github, itch, msstore]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && inputs.flavor == 'production' && contains(fromJSON(needs.prepare.outputs.targets), 'mas') }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    concurrency:
+      group: mas-publish
+      cancel-in-progress: false
+    env:
+      TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      ASC_APP_ID: ${{ vars.ASC_APP_ID }}
+      PRIVATE_SHA: ${{ needs.prepare.outputs.private_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: release
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-assets
+          path: assets
+
+      - name: Import the App Store signing identities
+        env:
+          MAS_APP_CERT_P12: ${{ secrets.MAS_APP_CERT_P12 }}
+          MAS_APP_CERT_PASSWORD: ${{ secrets.MAS_APP_CERT_PASSWORD }}
+          MAS_INSTALLER_CERT_P12: ${{ secrets.MAS_INSTALLER_CERT_P12 }}
+          MAS_INSTALLER_CERT_PASSWORD: ${{ secrets.MAS_INSTALLER_CERT_PASSWORD }}
+          API_KEY: ${{ secrets.APPLE_API_KEY_P8 }}
+          ASC_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          ADMIN_KEY: ${{ secrets.ASC_ADMIN_KEY_P8 }}
+          ADMIN_KEY_ID: ${{ secrets.ASC_ADMIN_KEY_ID }}
+          ADMIN_ISSUER: ${{ secrets.ASC_ADMIN_ISSUER_ID }}
+        run: |
+          [ -f assets/mac-unsigned.tar ] || { echo "::error::$BUILD_TAG is missing mac-unsigned.tar"; exit 1; }
+          if [ -n "$ADMIN_KEY$ADMIN_KEY_ID$ADMIN_ISSUER" ]; then
+            [ -n "$ADMIN_KEY" ] && [ -n "$ADMIN_KEY_ID" ] && [ -n "$ADMIN_ISSUER" ] ||
+              { echo '::error::Set all three ASC_ADMIN_* secrets together'; exit 1; }
+            API_KEY=$ADMIN_KEY
+            ASC_API_KEY_ID=$ADMIN_KEY_ID
+            ASC_API_ISSUER_ID=$ADMIN_ISSUER
+          fi
+          required=(TEAM_ID ASC_APP_ID MAS_APP_CERT_P12 MAS_APP_CERT_PASSWORD MAS_INSTALLER_CERT_P12 MAS_INSTALLER_CERT_PASSWORD)
+          missing=()
+          for name in "${required[@]}"; do [ -n "${!name}" ] || missing+=("$name"); done
+          [ ${#missing[@]} -eq 0 ] || { echo "::error::Missing MAS settings: ${missing[*]}"; exit 1; }
+          [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ && "$ASC_APP_ID" =~ ^[0-9]+$ ]] ||
+            { echo '::error::Check APPLE_TEAM_ID and numeric ASC_APP_ID'; exit 1; }
+          [[ -n "$API_KEY" && "$ASC_API_KEY_ID" =~ ^[A-Z0-9]+$ && -n "$ASC_API_ISSUER_ID" ]] ||
+            { echo '::error::Configure APPLE_API_* or ASC_ADMIN_* with an App Store Connect team key'; exit 1; }
+
+          umask 077
+          API_PRIVATE_KEYS_DIR="$RUNNER_TEMP/mas"
+          mkdir -p "$API_PRIVATE_KEYS_DIR"
+          key_file="$API_PRIVATE_KEYS_DIR/AuthKey_$ASC_API_KEY_ID.p8"
+          keychain="$API_PRIVATE_KEYS_DIR/release.keychain-db"
+          password=$(openssl rand -hex 16)
+          printf '::add-mask::%s\n' "$password"
+          printf '%s\n' "$API_KEY" > "$key_file"
+          printf '%s' "$MAS_APP_CERT_P12" | base64 --decode > "$API_PRIVATE_KEYS_DIR/app.p12"
+          printf '%s' "$MAS_INSTALLER_CERT_P12" | base64 --decode > "$API_PRIVATE_KEYS_DIR/installer.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$API_PRIVATE_KEYS_DIR/app.p12" -k "$keychain" -P "$MAS_APP_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security import "$API_PRIVATE_KEYS_DIR/installer.p12" -k "$keychain" -P "$MAS_INSTALLER_CERT_PASSWORD" -T /usr/bin/productbuild >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          rm -f "$API_PRIVATE_KEYS_DIR/app.p12" "$API_PRIVATE_KEYS_DIR/installer.p12"
+
+          app_identity=$(security find-identity -v -p codesigning "$keychain" |
+            awk -F'"' -v team="($TEAM_ID)" '
+              $2 ~ /^(Apple Distribution|3rd Party Mac Developer Application): / && index($2, team) && !found {
+                split($1, fields, " "); print fields[2]; found=1
+              }')
+          installer_identity=$(security find-identity -v -p basic "$keychain" |
+            awk -F'"' -v team="($TEAM_ID)" '
+              $2 ~ /^(Mac Installer Distribution|3rd Party Mac Developer Installer): / && index($2, team) && !found {
+                print $2; found=1
+              }')
+          [ -n "$app_identity" ] && [ -n "$installer_identity" ] ||
+            { echo '::error::Both Mac App Store identities must be valid and belong to APPLE_TEAM_ID'; exit 1; }
+          printf '::add-mask::%s\n' "$app_identity" "$installer_identity"
+          printf 'MAS_KEYCHAIN=%s\nMAS_APP_IDENTITY=%s\nMAS_INSTALLER_IDENTITY=%s\nASC_API_KEY_FILE=%s\nASC_API_KEY_ID=%s\nASC_API_ISSUER_ID=%s\n' \
+            "$keychain" "$app_identity" "$installer_identity" "$key_file" "$ASC_API_KEY_ID" "$ASC_API_ISSUER_ID" >> "$GITHUB_ENV"
+          printf 'API_PRIVATE_KEYS_DIR=%s\n' "$API_PRIVATE_KEYS_DIR" >> "$GITHUB_ENV"
+
+      - name: Sign and pack the sandboxed app
+        id: pack
+        run: |
+          mkdir -p "$API_PRIVATE_KEYS_DIR/app"
+          tar -C "$API_PRIVATE_KEYS_DIR/app" -xf assets/mac-unsigned.tar
+          bash release/pack-mas.sh "$API_PRIVATE_KEYS_DIR/app/BuryTheSwarm.app" "$API_PRIVATE_KEYS_DIR/BuryTheSwarm.pkg" "$VERSION"
+
+      - name: Validate and upload the package to App Store Connect
+        id: delivery
+        run: |
+          run_altool() {
+            local stage=$1 status codes detail
+            shift
+            local log="$API_PRIVATE_KEYS_DIR/altool-$stage.json"
+            if xcrun altool "$@" --api-key "$ASC_API_KEY_ID" --api-issuer "$ASC_API_ISSUER_ID" --output-format json > "$log" 2>&1; then
+              printf 'altool %s succeeded\n' "$stage"
+              return
+            else
+              status=$?
+            fi
+            # Apple diagnostics can contain signed URLs. Log the exit status and public ITMS codes.
+            codes=$( { grep -Eo 'ITMS-[0-9]{4,6}' "$log" || true; } | sort -u | paste -sd, -)
+            detail="altool $stage failed (exit $status${codes:+, $codes})"
+            printf '::error::%s\n' "$detail"
+            printf 'result=%s\n' "$detail" >> "$GITHUB_OUTPUT"
+            return "$status"
+          }
+          pkg="$API_PRIVATE_KEYS_DIR/BuryTheSwarm.pkg"
+          run_altool validation --validate-app "$pkg"
+          run_altool upload --upload-package "$pkg" --wait
+          echo 'result=altool validated and uploaded the package for TestFlight' >> "$GITHUB_OUTPUT"
+
+      - name: Clean up App Store signing material
+        if: always()
+        run: |
+          API_PRIVATE_KEYS_DIR="$RUNNER_TEMP/mas"
+          security delete-keychain "$API_PRIVATE_KEYS_DIR/release.keychain-db" >/dev/null 2>&1 || true
+          rm -f "$API_PRIVATE_KEYS_DIR"/AuthKey_*.p8 "$API_PRIVATE_KEYS_DIR/app.p12" "$API_PRIVATE_KEYS_DIR/installer.p12" \
+            "$API_PRIVATE_KEYS_DIR/altool-validation.json" "$API_PRIVATE_KEYS_DIR/altool-upload.json"
+
+      - name: Record the Mac App Store build and delivery result
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAS_BUILD: ${{ steps.pack.outputs.build_number }}
+          DELIVERY_RESULT: ${{ steps.delivery.outputs.result }}
+        run: |
+          if [ -z "$MAS_BUILD" ]; then
+            printf -- '- Publish mas | %s | %s | failed before assigning a build number\n' "$VERSION" "$PRIVATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          line="- Publish mas | $VERSION | $PRIVATE_SHA | macOS build $MAS_BUILD | ${DELIVERY_RESULT:-package step failed, see job log}"
+          printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+
+          player_tag="v$VERSION"
+          exists=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$player_tag" 'any(.[][]; .tag_name == $tag)')
+          tag="$BUILD_TAG"
+          if [ "$exists" = true ]; then tag="$player_tag"; fi
+          notes=$(gh release view "$tag" --json body --jq .body)
+          if ! grep -Fxq -- "$line" <<< "$notes"; then
+            printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" --notes-file -
+          fi
