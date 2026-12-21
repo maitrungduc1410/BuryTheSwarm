@@ -256,15 +256,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           line="- Publish github | $VERSION | $PRIVATE_SHA | drafted Windows zip, notarized macOS DMG and Linux tar.gz"
-          build_notes=$(gh release view "$BUILD_TAG" --json body --jq .body)
-          {
-            printf 'Bury the Swarm %s. Free, full game. Windows (zip), macOS (dmg) and Linux (tar.gz).\n\n' "$VERSION"
-            printf '%s\n' "$line"
-            sed -n '/^- Publish /p' <<< "$build_notes"
-          } > "$RUNNER_TEMP/release-notes.md"
+          # Players read these notes, so run records stay on the build draft and in the run summary.
+          printf 'Bury the Swarm %s. Free, full game. Windows (zip), macOS (dmg) and Linux (tar.gz).\n' "$VERSION" > "$RUNNER_TEMP/release-notes.md"
           url=$(gh release create "v$VERSION" --draft --title "Bury the Swarm $VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" \
             assets/BuryTheSwarm-windows.zip assets/BuryTheSwarm-macos.dmg assets/BuryTheSwarm-linux.tar.gz)
           printf '%s ([draft](%s))\n' "$line" "$url" >> "$GITHUB_STEP_SUMMARY"
+          notes=$(gh release view "$BUILD_TAG" --json body --jq .body)
+          if ! grep -Fxq -- "$line" <<< "$notes"; then
+            printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$BUILD_TAG" --notes-file -
+          fi
 
       - name: Attach the signed debug app
         if: inputs.flavor == 'debug'
@@ -360,14 +360,9 @@ jobs:
           fi
           printf '%s ([itch.io](https://%s.itch.io/%s))\n' "$line" "${ITCH_GAME%%/*}" "${ITCH_GAME#*/}" >> "$GITHUB_STEP_SUMMARY"
 
-          # itch can run before github creates the player draft. Keep those lines with the build until then.
-          player_tag="v$VERSION"
-          exists=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq -r --arg tag "$player_tag" 'any(.[][]; .tag_name == $tag)')
-          tag="$BUILD_TAG"
-          if [ "$exists" = true ]; then tag="$player_tag"; fi
-          notes=$(gh release view "$tag" --json body --jq .body)
-          printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" --notes-file -
+          # Run records go on the build draft only; the player release keeps its short description.
+          notes=$(gh release view "$BUILD_TAG" --json body --jq .body)
+          printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$BUILD_TAG" --notes-file -
 
   msstore:
     # Wait for other release-note writers before adding the MSIX line.
@@ -409,15 +404,9 @@ jobs:
           line="- Publish msstore | $VERSION | $PRIVATE_SHA | packaged Windows MSIX $MSIX_VERSION"
           printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
 
-          # Carry the line into the player release even if github runs later.
-          player_tag="v$VERSION"
-          exists=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq -r --arg tag "$player_tag" 'any(.[][]; .tag_name == $tag)')
-          tag="$BUILD_TAG"
-          if [ "$exists" = true ]; then tag="$player_tag"; fi
-          notes=$(gh release view "$tag" --json body --jq .body)
+          notes=$(gh release view "$BUILD_TAG" --json body --jq .body)
           if ! grep -Fxq -- "$line" <<< "$notes"; then
-            printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" --notes-file -
+            printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$BUILD_TAG" --notes-file -
           fi
 
       - uses: microsoft/setup-msstore-cli@v1.4
@@ -579,12 +568,7 @@ jobs:
           line="- Publish mas | $VERSION | $PRIVATE_SHA | macOS build $MAS_BUILD | ${DELIVERY_RESULT:-package step failed, see job log}"
           printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
 
-          player_tag="v$VERSION"
-          exists=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq -r --arg tag "$player_tag" 'any(.[][]; .tag_name == $tag)')
-          tag="$BUILD_TAG"
-          if [ "$exists" = true ]; then tag="$player_tag"; fi
-          notes=$(gh release view "$tag" --json body --jq .body)
+          notes=$(gh release view "$BUILD_TAG" --json body --jq .body)
           if ! grep -Fxq -- "$line" <<< "$notes"; then
-            printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" --notes-file -
+            printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$BUILD_TAG" --notes-file -
           fi
