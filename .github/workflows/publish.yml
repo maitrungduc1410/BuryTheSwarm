@@ -492,8 +492,11 @@ jobs:
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
-          security import "$API_PRIVATE_KEYS_DIR/app.p12" -k "$keychain" -P "$MAS_APP_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
-          security import "$API_PRIVATE_KEYS_DIR/installer.p12" -k "$keychain" -P "$MAS_INSTALLER_CERT_PASSWORD" -T /usr/bin/productbuild >/dev/null
+          # Both certificates may share one private key (same CSR). The second import then keeps
+          # the first one's access list, so allow both tools each time or productbuild hangs on a prompt.
+          key_access=(-T /usr/bin/codesign -T /usr/bin/productbuild)
+          security import "$API_PRIVATE_KEYS_DIR/app.p12" -k "$keychain" -P "$MAS_APP_CERT_PASSWORD" "${key_access[@]}" >/dev/null
+          security import "$API_PRIVATE_KEYS_DIR/installer.p12" -k "$keychain" -P "$MAS_INSTALLER_CERT_PASSWORD" "${key_access[@]}" >/dev/null
           security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
           # codesign ignores --keychain unless the keychain is also on the user search list.
           keychains=("$keychain")
@@ -520,6 +523,7 @@ jobs:
 
       - name: Sign and pack the sandboxed app
         id: pack
+        timeout-minutes: 15
         run: |
           mkdir -p "$API_PRIVATE_KEYS_DIR/app"
           tar -C "$API_PRIVATE_KEYS_DIR/app" -xf assets/mac-unsigned.tar
