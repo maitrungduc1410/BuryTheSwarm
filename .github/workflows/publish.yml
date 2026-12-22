@@ -495,6 +495,10 @@ jobs:
           security import "$API_PRIVATE_KEYS_DIR/app.p12" -k "$keychain" -P "$MAS_APP_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
           security import "$API_PRIVATE_KEYS_DIR/installer.p12" -k "$keychain" -P "$MAS_INSTALLER_CERT_PASSWORD" -T /usr/bin/productbuild >/dev/null
           security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          # codesign ignores --keychain unless the keychain is also on the user search list.
+          keychains=("$keychain")
+          while IFS= read -r path; do keychains+=("$path"); done < <(security list-keychains -d user | sed -En 's/^[[:space:]]*"(.*)"$/\1/p')
+          security list-keychains -d user -s "${keychains[@]}"
           rm -f "$API_PRIVATE_KEYS_DIR/app.p12" "$API_PRIVATE_KEYS_DIR/installer.p12"
 
           app_identity=$(security find-identity -v -p codesigning "$keychain" |
